@@ -47,6 +47,8 @@ const fallback = {
     install_after_download: true,
     delete_pkg_after_install: true,
     verify_downloads: false,
+    ffpfsc_drive: "",
+    ffpfsc_recompress: true,
     home_shortcut: true,
     max_connections: 4,
     source_policy: {

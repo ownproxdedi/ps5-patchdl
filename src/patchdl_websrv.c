@@ -223,7 +223,7 @@ static struct {
     char download_drive[32];       /* /data, /mnt/extN or /mnt/usbN */
     char ffpfsc_drive[32];         /* workload drive for ffpfsc titles, "" = download drive */
     int  ffpfsc_recompress;        /* after a ffpfsc update: compress back via Game Compressor */
-} g_cfg = { "deny", 1, 1, 0, 1, 4, "/data", "", 0 };
+} g_cfg = { "deny", 1, 1, 0, 1, 4, "/data", "", 1 };
 
 /* workers share one job, extra titles queue. the sidecar bitmap survives
    reboots. lock: g_pool.mtx, not g_mutex */
