@@ -5659,78 +5659,364 @@ typedef struct {
     char tid[16];          /* 9-char base title id */
     char bak[300];         /* the set-aside old image */
     char drive[32];        /* workload drive */
-    char source_path[256]; /* the fresh install's folder, Game Compressor's source */
+    char source_path[256]; /* the fresh install's folder (unused fallback) */
+    char ver[16];          /* version the install verified at */
 } ff_recomp_job_t;
+
+/* one string field of the GC op with this id, from /api/gc/history
+   (newest first there, so ours is near the front). "" when not found */
+static void
+gc_op_field(const char *body, const char *op_id, const char *field,
+            char *out, size_t out_sz) {
+    char   anchor[64];
+    const char *p, *v;
+    size_t o = 0;
+    out[0] = '\0';
+    snprintf(anchor, sizeof anchor, "\"id\":\"%s\"", op_id);
+    p = strstr(body, anchor);
+    if (!p) return;
+    snprintf(anchor, sizeof anchor, "\"%s\":\"", field);
+    v = strstr(p, anchor);
+    if (!v) return;
+    v += strlen(anchor);
+    while (*v && *v != '"' && o + 1 < out_sz) {
+        if (*v == '\\' && v[1]) v++;   /* keep the escaped char itself */
+        out[o++] = *v++;
+    }
+    out[o] = '\0';
+}
+
+/* --- dump the updated install's loose files ------------------------------
+   A genuine install's files only exist decrypted inside its kernel PFS
+   mount, which the system puts up while the game is launched (at
+   system_ex/app/<title>). GC cannot see a genuine install at all (its
+   discovery skips titles without an SMP mount link), so PatchDL copies
+   the mounted tree to a staging folder on the work drive first; GC then
+   compresses that folder, a source kind it does handle. The copy runs
+   through the scanner's kept system-root fd, the same way scans read
+   title files after the threads are running. */
+
+static int
+dump_param_version_ok(int rootfd, const char *cand, const char *ver) {
+    char    path[320];
+    char    buf[8192];
+    ssize_t n;
+    int     fd;
+    snprintf(path, sizeof path, "%s/sce_sys/param.json", cand);
+    fd = openat(rootfd, path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    n = pread(fd, buf, sizeof(buf) - 1, 0);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return !ver[0] || strstr(buf, ver) != NULL;
+}
+
+/* the mount candidate whose param.json belongs to this title version */
+static int
+dump_find_mount(int rootfd, const char *tid, const char *base, const char *ver,
+                char *cand, size_t cand_sz) {
+    /* system_ex mounts first (a running genuine install), then the app
+       dirs a shadowmount from the old image could still cover */
+    static const char *const fmts[] = {
+        "system_ex/app/%s", "mnt/ext0/system_ex/app/%s",
+        "mnt/ext1/system_ex/app/%s", "user/app/%s",
+        "mnt/ext0/user/app/%s", "mnt/ext1/user/app/%s", NULL,
+    };
+    char names[2][40];
+    snprintf(names[0], sizeof(names[0]), "%s", tid);
+    snprintf(names[1], sizeof(names[1]), "%s", base ? base : "");
+    for (int f = 0; fmts[f]; f++)
+        for (int v = 0; v < 2; v++) {
+            if (v && (!names[1][0] || !strcmp(names[0], names[1]))) continue;
+            char rel[320];
+            snprintf(rel, sizeof rel, fmts[f], names[v]);
+            if (dump_param_version_ok(rootfd, rel, ver)) {
+                snprintf(cand, cand_sz, "%s", rel);
+                return 1;
+            }
+        }
+    return 0;
+}
+
+static int
+mkdir_p_abs(const char *path) {
+    char   tmp[512];
+    size_t n = strlen(path);
+    if (n >= sizeof tmp) return -1;
+    memcpy(tmp, path, n + 1);
+    for (size_t i = 1; i < n; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            mkdir(tmp, 0777);
+            tmp[i] = '/';
+        }
+    }
+    return mkdir(tmp, 0777) == 0 || errno == EEXIST ? 0 : -1;
+}
+
+typedef struct {
+    int       rootfd;
+    char     *iobuf;
+    size_t    iosz;
+    long long files, bytes;
+    char      err[256];
+} dump_ctx_t;
+
+/* recursive copy, rel paths via the system root, dest absolute */
+static int
+dump_copy_tree(dump_ctx_t *c, const char *rel, const char *dest) {
+    int   fd;
+    DIR  *d;
+    if (mkdir(dest, 0777) < 0 && errno != EEXIST) {
+        snprintf(c->err, sizeof c->err, "mkdir %s: %s", dest, strerror(errno));
+        return -1;
+    }
+    fd = openat(c->rootfd, rel, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        snprintf(c->err, sizeof c->err, "open %s: %s", rel, strerror(errno));
+        return -1;
+    }
+    d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        snprintf(c->err, sizeof c->err, "fdopendir %s: %s", rel, strerror(errno));
+        return -1;
+    }
+    struct dirent *de;
+    int rc = 0;
+    while (rc == 0 && (de = readdir(d))) {
+        char   rpath[PATH_MAX], dpath[PATH_MAX];
+        struct stat st;
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        snprintf(rpath, sizeof rpath, "%s/%s", rel, de->d_name);
+        snprintf(dpath, sizeof dpath, "%s/%s", dest, de->d_name);
+        if (fstatat(c->rootfd, rpath, &st, AT_SYMLINK_NOFOLLOW) < 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            rc = dump_copy_tree(c, rpath, dpath);
+        } else if (S_ISREG(st.st_mode)) {
+            if (!strcmp(de->d_name, "app.pkg") || !strcmp(de->d_name, "app.json") ||
+                !strcmp(de->d_name, "patch.pkg") || !strcmp(de->d_name, "patch.json"))
+                continue;
+            int in = openat(c->rootfd, rpath, O_RDONLY | O_CLOEXEC);
+            int out = in >= 0 ? open(dpath, O_WRONLY | O_CREAT | O_TRUNC, 0666) : -1;
+            if (in < 0 || out < 0) {
+                snprintf(c->err, sizeof c->err, "copy %s: %s", rpath, strerror(errno));
+                if (in >= 0) close(in);
+                if (out >= 0) close(out);
+                rc = -1;
+                break;
+            }
+            ssize_t n;
+            while ((n = read(in, c->iobuf, c->iosz)) > 0) {
+                ssize_t off = 0;
+                while (off < n) {
+                    ssize_t w = write(out, c->iobuf + off, (size_t)(n - off));
+                    if (w <= 0) break;
+                    off += w;
+                }
+                if (off < n) { rc = -1; break; }
+                c->bytes += n;
+            }
+            if (n < 0) rc = -1;
+            close(in);
+            close(out);
+            if (rc) {
+                snprintf(c->err, sizeof c->err, "copy %s: %s", rpath, strerror(errno));
+                break;
+            }
+            c->files++;
+            if (c->files % 200 == 0)
+                pkg_log_note("recompress: dumping updated game files...");
+        }
+    }
+    closedir(d);
+    return rc;
+}
+
+/* remove the staging folder again (only ever applied to the exact
+   <homebrew>/<title> folder this dump created) */
+static void
+dump_rm_tree(const char *dest) {
+    DIR *d = opendir(dest);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            char path[PATH_MAX];
+            struct stat st;
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            snprintf(path, sizeof path, "%s/%s", dest, de->d_name);
+            if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode))
+                dump_rm_tree(path);
+            else
+                unlink(path);
+        }
+        closedir(d);
+    }
+    rmdir(dest);
+}
+
+/* same check on the staged copy, absolute path in the process view */
+static int
+dump_param_version_ok_at_abs(const char *staging, const char *ver) {
+    char    path[512];
+    char    buf[8192];
+    ssize_t n;
+    int     fd;
+    snprintf(path, sizeof path, "%s/sce_sys/param.json", staging);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return !ver[0] || strstr(buf, ver) != NULL;
+}
 
 static void *
 ffpfsc_recompress_thread(void *arg) {
     ff_recomp_job_t *job = arg;
-    char             line[640], url[1400], enc[512], body[8192], output[320] = "";
-    char             dest[16] = "", usb_id[16] = "";
-    int              seen_busy = 0, idle_polls = 0, done_ok = 0;
+    char             line[700], url[1400], enc[512], body[32768];
+    char             output[320] = "", staging[320], cand[320] = "";
+    char             op_id[32] = "";
+    const char      *base = strrchr(job->source_path, '/');
+    int              rootfd, done_ok = 0;
 
     signal(SIGPIPE, SIG_IGN);   /* a GC disconnect must not kill the payload */
-    snprintf(line, sizeof line, "recompress %s: asking Game Compressor on :%d (drive %s)",
-             job->tid, GC_PORT, job->drive);
+    base = base ? base + 1 : job->source_path;
+    snprintf(line, sizeof line,
+             "recompress %s: preparing to dump the updated install (drive %s, base %s)",
+             job->tid, job->drive, base);
     pkg_log_note(line);
-    if (!strcmp(job->drive, "/data")) {
-        snprintf(dest, sizeof dest, "internal");
-        snprintf(output, sizeof output, "/data/homebrew/%s.ffpfsc", job->tid);
-    } else if (!strncmp(job->drive, "/mnt/usb", 8)) {
-        snprintf(dest, sizeof dest, "usb");
-        snprintf(usb_id, sizeof usb_id, "%s", job->drive + 5); /* usbN */
-        snprintf(output, sizeof output, "%s/homebrew/%s.ffpfsc", job->drive, job->tid);
-    } else {
+
+    rootfd = patchdl_scan_root_fd();
+    if (rootfd < 0) {
         snprintf(line, sizeof line,
-                 "recompress %s: Game Compressor has no %s target, pick internal or USB "
-                 "as ffpfsc drive; game stays installed, old image at %s",
-                 job->tid, job->drive, job->bak);
+                 "recompress %s: no system root handle, cannot dump; game stays installed",
+                 job->tid);
         pkg_log_note(line);
         free(job);
         return NULL;
     }
-    gc_url_encode(job->source_path, enc, sizeof enc);
-    snprintf(url, sizeof url,
-             "/api/gc/compress?titleId=%s&sourcePath=%s&format=exfat"
-             "&destination=%s%s%s&deletePolicy=keep",
-             job->tid, enc, dest, usb_id[0] ? "&usbId=" : "", usb_id);
-    if (gc_http_get(url, body, sizeof body) || !strstr(body, "\"ok\":true")) {
+
+    /* the decrypted files only exist while the updated game is launched;
+       wait for its mount to show up, the user may launch it meanwhile */
+    if (!dump_find_mount(rootfd, job->tid, base, job->ver, cand, sizeof cand)) {
         snprintf(line, sizeof line,
-                 "recompress %s: Game Compressor did not start the job (is it running?); "
+                 "recompress %s: launch the updated game now (disc in, if asked) "
+                 "so its files can be dumped; waiting at its title screen...",
+                 job->tid);
+        pkg_log_note(line);
+        for (int waited = 0; waited < 30 * 60; waited += 20) {
+            sleep(20);
+            if (dump_find_mount(rootfd, job->tid, base, job->ver, cand, sizeof cand))
+                break;
+        }
+    }
+    if (!cand[0]) {
+        snprintf(line, sizeof line,
+                 "recompress %s: updated game's files never appeared mounted; "
                  "game stays installed, old image at %s", job->tid, job->bak);
         pkg_log_note(line);
         free(job);
         return NULL;
     }
-    /* the compress job can run for hours on a big game; poll while it runs */
-    for (int waited = 0; waited < 3 * 3600 && !done_ok; waited += 15) {
-        struct stat st;
-        sleep(15);
-        if (gc_http_get("/api/gc/job", body, sizeof body) == 0 &&
-            strstr(body, "\"busy\":true")) {
-            seen_busy = 1;
-            idle_polls = 0;
-            continue;
+
+    /* staging folder where GC finds folder games and where the .ffpfsc
+       will land next to it: <work drive>/homebrew/<title> */
+    snprintf(staging, sizeof staging, "%s/homebrew/%s", job->drive, job->tid);
+    snprintf(output, sizeof output, "%s/homebrew/%s.ffpfsc", job->drive, job->tid);
+    pkg_log_note("recompress: dumping updated game files (can take a while)...");
+    {
+        dump_ctx_t c;
+        memset(&c, 0, sizeof c);
+        c.rootfd = rootfd;
+        c.iosz = 1024 * 1024;
+        c.iobuf = malloc(c.iosz);
+        if (!c.iobuf || mkdir_p_abs(staging) < 0 ||
+            dump_copy_tree(&c, cand, staging) < 0) {
+            snprintf(line, sizeof line,
+                     "recompress %s: dump failed (%s); game stays installed, old image at %s",
+                     job->tid, c.err[0] ? c.err : "out of memory", job->bak);
+            pkg_log_note(line);
+            free(c.iobuf);
+            dump_rm_tree(staging);
+            free(job);
+            return NULL;
         }
-        if (stat(output, &st) == 0 && st.st_size > 0) {
-            done_ok = 1;   /* also catches a job that finished before poll one */
-            break;
-        }
-        if (++idle_polls > 4)
-            break;   /* idle well past the start and still no output */
-    }
-    (void)seen_busy;
-    if (!done_ok) {
+        free(c.iobuf);
         snprintf(line, sizeof line,
-                 "recompress %s: no %s appeared; game stays installed, old image at %s",
-                 job->tid, output, job->bak);
+                 "recompress %s: dumped %lld files (%lld MB) from %s, asking Game Compressor",
+                 job->tid, c.files, c.bytes / (1024 * 1024), cand);
+        pkg_log_note(line);
+    }
+    if (!dump_param_version_ok_at_abs(staging, job->ver)) {
+        /* the staged copy does not carry the updated version; GC would
+           happily compress the wrong thing, so stop here */
+        snprintf(line, sizeof line,
+                 "recompress %s: dumped folder is not version %s; aborting, game stays installed",
+                 job->tid, job->ver);
+        pkg_log_note(line);
+        dump_rm_tree(staging);
+        free(job);
+        return NULL;
+    }
+
+    gc_url_encode(staging, enc, sizeof enc);
+    snprintf(url, sizeof url,
+             "/api/gc/compress?titleId=%s&sourcePath=%s&format=exfat"
+             "&destination=keep&deletePolicy=after", job->tid, enc);
+    if (gc_http_get(url, body, sizeof body) || !strstr(body, "\"ok\":true")) {
+        snprintf(line, sizeof line,
+                 "recompress %s: Game Compressor did not start the job (is it running?); "
+                 "dump kept at %s, game stays installed, old image at %s",
+                 job->tid, staging, job->bak);
         pkg_log_note(line);
         free(job);
         return NULL;
     }
-    /* the .ffpfsc is verified by Game Compressor's own mount check; take
-       the temporary genuine install off so SMP registers the image, not
-       both. saves stay either way */
+    {
+        const char *idp = strstr(body, "\"id\":\"");
+        if (idp) {
+            size_t n = strcspn(idp + 6, "\"");
+            if (n < sizeof op_id) {
+                memcpy(op_id, idp + 6, n);
+                op_id[n] = '\0';
+            }
+        }
+    }
+    /* compress can run for hours on a big game; poll while it runs, and
+       on the way out ask GC's history what the job actually did */
+    for (int waited = 0; waited < 3 * 3600 && !done_ok; waited += 15) {
+        struct stat st;
+        int busy;
+        sleep(15);
+        busy = gc_http_get("/api/gc/job", body, sizeof body) == 0 &&
+               strstr(body, "\"busy\":true") != NULL;
+        if (busy) continue;
+        if (stat(output, &st) == 0 && st.st_size > 0)
+            done_ok = 1;
+        else if (waited > 120)
+            break;   /* idle again and still no output: it failed inside GC */
+    }
+    if (!done_ok) {
+        char status[64] = "", error[256] = "", gcout[320] = "";
+        if (op_id[0] && gc_http_get("/api/gc/history", body, sizeof body) == 0) {
+            gc_op_field(body, op_id, "status", status, sizeof status);
+            gc_op_field(body, op_id, "error", error, sizeof error);
+            gc_op_field(body, op_id, "outputPath", gcout, sizeof gcout);
+        }
+        snprintf(line, sizeof line,
+                 "recompress %s: no ffpfsc appeared (GC %s status=%s error=%s output=%s); "
+                 "game stays installed, old image at %s",
+                 job->tid, op_id, status[0] ? status : "?", error[0] ? error : "?",
+                 gcout[0] ? gcout : "?", job->bak);
+        pkg_log_note(line);
+        free(job);
+        return NULL;
+    }
+    /* GC verified the image by mounting it; take the temporary genuine
+       install off so SMP registers the image, not both. saves stay */
     {
         char msg[128];
         (void)patchdl_install_uninstall(job->tid, 0, msg, sizeof msg);
@@ -5747,6 +6033,7 @@ ffpfsc_recompress_thread(void *arg) {
     free(job);
     return NULL;
 }
+
 
 /* did the install really take this pkg? version and app.json (the file
    and size) must both say so */
@@ -5842,6 +6129,7 @@ check_one_install(int idx) {
                 st->recompress_started = 1;
                 if ((rj = calloc(1, sizeof *rj))) {
                     snprintf(rj->tid, sizeof rj->tid, "%.9s", tid);
+                    snprintf(rj->ver, sizeof rj->ver, "%s", st->version);
                     snprintf(rj->bak, sizeof rj->bak, "%s", st->ffpfsc_bak);
                     snprintf(rj->drive, sizeof rj->drive, "%s", st->ffpfsc_drive);
                     for (size_t i = 0; i < g_title_count; i++)
