@@ -13,8 +13,10 @@
 
 #include <ps5/kernel.h>
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <time.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdatomic.h>
@@ -318,69 +320,205 @@ mount_shadow_from(const char *title_id, const struct statfs *mounts, int nmounts
     }
 }
 
-/* SMP's own scan roots (its defaults, config.ini may add more). a .ffpfsc
-   image is named after the title id, with or without the _NN suffix the
-   app dir carries. returns 1 and fills the full path when one is there */
+/* SMP writes the mounted source path into <title>/mount.lnk and, for
+   image titles, the outermost image file into mount_img.lnk (first line
+   each). that is authoritative whatever the image is named or wherever
+   SMP's scan found it, so it comes first. the directory search after it
+   covers titles without those files (etaHEN-style mounts) */
 static int
-find_ffpfsc_image(const char *title_id, char *out, size_t out_sz) {
-    static const char *const roots[] = {
-        "/data/homebrew", "/data/etaHEN/games",
-        "/mnt/ext0/homebrew", "/mnt/ext1/homebrew",
-        "/mnt/ext0/etaHEN/games", "/mnt/ext1/etaHEN/games",
-        "/mnt/usb0/homebrew", "/mnt/usb1/homebrew", "/mnt/usb2/homebrew",
-        "/mnt/usb3/homebrew", "/mnt/usb4/homebrew", "/mnt/usb5/homebrew",
-        "/mnt/usb6/homebrew", "/mnt/usb7/homebrew",
-        "/mnt/usb0/etaHEN/games", "/mnt/usb1/etaHEN/games",
-        "/mnt/usb2/etaHEN/games", "/mnt/usb3/etaHEN/games",
-        "/mnt/usb4/etaHEN/games", "/mnt/usb5/etaHEN/games",
-        "/mnt/usb6/etaHEN/games", "/mnt/usb7/etaHEN/games",
-        "/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3",
-        "/mnt/usb4", "/mnt/usb5", "/mnt/usb6", "/mnt/usb7",
-        NULL,
-    };
-    /* base 9 chars and the full dir name, either can be the file's stem */
-    char names[2][40];
-    snprintf(names[0], sizeof(names[0]), "%.9s", title_id);
-    snprintf(names[1], sizeof(names[1]), "%s", title_id);
-    for (int v = 0; v < 2; v++) {
-        if (v && !strcmp(names[0], names[1])) continue;
-        for (int i = 0; roots[i]; i++) {
-            char p[PATH_MAX];
-            struct stat st;
-            snprintf(p, sizeof(p), "%s/%s.ffpfsc", roots[i], names[v]);
-            if (stat(sys_path(p), &st) == 0 && S_ISREG(st.st_mode)) {
-                strncpy(out, p, out_sz - 1);
-                out[out_sz - 1] = '\0';
-                return 1;
+ends_ffpfsc(const char *p) {
+    size_t n = strlen(p);
+    return n > 7 && !strncasecmp(p + n - 7, ".ffpfsc", 7);
+}
+
+static int
+ci_contains(const char *hay, const char *needle) {
+    size_t n = strlen(needle);
+    if (!n) return 0;
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < n && hay[i] &&
+               tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == n) return 1;
+    }
+    return 0;
+}
+
+/* first line of a title's link file, trimmed */
+static int
+read_link_line(const char *dir, const char *name, char *out, size_t out_sz) {
+    char  buf[512];
+    char *eol;
+    if (read_small_file(dir, name, buf, sizeof(buf))) return 0;
+    eol = strchr(buf, '\n');
+    if (eol) *eol = '\0';
+    size_t n = strlen(buf);
+    while (n && (buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t'))
+        buf[--n] = '\0';
+    if (!buf[0] || n >= out_sz) return 0;
+    memcpy(out, buf, n + 1);
+    return 1;
+}
+
+#define FFPFSC_CAND_MAX 512
+static char   g_ffpfsc_cand[FFPFSC_CAND_MAX][256];
+static int    g_ffpfsc_cand_count;
+static time_t g_ffpfsc_cand_at;
+
+/* every .ffpfsc file under one root, and one level down (SMP scans
+   depth 2), title-agnostic: matching by title id happens afterwards,
+   on the full path, so one enumeration serves every title */
+static void
+ffpfsc_scan_root(const char *root) {
+    DIR *d = opendir(sys_path(root));
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        char        path[PATH_MAX];
+        struct stat st;
+        if (de->d_name[0] == '.') continue;
+        snprintf(path, sizeof(path), "%s/%s", root, de->d_name);
+        if (stat(sys_path(path), &st)) continue;
+        if (S_ISREG(st.st_mode)) {
+            if (ends_ffpfsc(de->d_name) && g_ffpfsc_cand_count < FFPFSC_CAND_MAX)
+                snprintf(g_ffpfsc_cand[g_ffpfsc_cand_count++],
+                         sizeof(g_ffpfsc_cand[0]), "%s", path);
+        } else if (S_ISDIR(st.st_mode)) {
+            DIR *sd = opendir(sys_path(path));
+            if (!sd) continue;
+            struct dirent *se;
+            while ((se = readdir(sd))) {
+                char spath[PATH_MAX];
+                struct stat sst;
+                if (se->d_name[0] == '.' || !ends_ffpfsc(se->d_name)) continue;
+                snprintf(spath, sizeof(spath), "%s/%s", path, se->d_name);
+                if (stat(sys_path(spath), &sst) || !S_ISREG(sst.st_mode)) continue;
+                if (g_ffpfsc_cand_count < FFPFSC_CAND_MAX)
+                    snprintf(g_ffpfsc_cand[g_ffpfsc_cand_count++],
+                             sizeof(g_ffpfsc_cand[0]), "%s", spath);
             }
+            closedir(sd);
         }
     }
-    /* manual.lst registrations can live anywhere */
+    closedir(d);
+}
+
+/* SMP's scan roots from config.ini ([scan] path = ...; setting any
+   replaces its built-in roots), else the built-in defaults. SMP's
+   manual.lst entries are added as candidates whatever they are */
+static void
+ffpfsc_enum_roots(char roots[][PATH_MAX], int *count, int max) {
+    static char cfg[16384];
+    *count = 0;
+    if (!read_small_file("/data/shadowmount", "config.ini", cfg, sizeof(cfg))) {
+        for (char *line = cfg; *line && *count < max; ) {
+            char *eol = strchr(line, '\n');
+            if (eol) *eol = '\0';
+            char *eq = strchr(line, '=');
+            if (eq) {
+                /* key before '=' is "path" (comments start with '#') */
+                char *k = line;
+                while (*k == ' ' || *k == '\t') k++;
+                if (!strncmp(k, "path", 4) && (k[4] == ' ' || k[4] == '\t' || k[4] == '=')) {
+                    char *v = eq + 1;
+                    while (*v == ' ' || *v == '\t') v++;
+                    size_t n = strlen(v);
+                    while (n && (v[n - 1] == '\r' || v[n - 1] == ' ' || v[n - 1] == '\t'))
+                        v[--n] = '\0';
+                    if (n && v[0] == '/' && n < PATH_MAX)
+                        snprintf(roots[*count++], PATH_MAX, "%s", v);
+                }
+            }
+            if (!eol) break;
+            line = eol + 1;
+        }
+    }
+    if (!*count) {
+        static const char *const defaults[] = {
+            "/data/homebrew", "/data/etaHEN/games",
+            "/mnt/ext0/homebrew", "/mnt/ext1/homebrew",
+            "/mnt/ext0/etaHEN/games", "/mnt/ext1/etaHEN/games",
+            "/mnt/usb0/homebrew", "/mnt/usb1/homebrew", "/mnt/usb2/homebrew",
+            "/mnt/usb3/homebrew", "/mnt/usb4/homebrew", "/mnt/usb5/homebrew",
+            "/mnt/usb6/homebrew", "/mnt/usb7/homebrew",
+            "/mnt/usb0/etaHEN/games", "/mnt/usb1/etaHEN/games",
+            "/mnt/usb2/etaHEN/games", "/mnt/usb3/etaHEN/games",
+            "/mnt/usb4/etaHEN/games", "/mnt/usb5/etaHEN/games",
+            "/mnt/usb6/etaHEN/games", "/mnt/usb7/etaHEN/games",
+            "/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3",
+            "/mnt/usb4", "/mnt/usb5", "/mnt/usb6", "/mnt/usb7",
+            NULL,
+        };
+        for (int i = 0; defaults[i] && *count < max; i++)
+            snprintf(roots[*count++], PATH_MAX, "%s", defaults[i]);
+    }
+    /* manual.lst paths can live anywhere; they are candidates as-is */
     {
-        char lst[8192];
+        static char lst[8192];
         if (!read_small_file("/data/shadowmount", "manual.lst", lst, sizeof(lst))) {
-            for (char *line = lst; *line; ) {
+            for (char *line = lst; *line && *count < max; ) {
                 char *eol = strchr(line, '\n');
-                size_t len = eol ? (size_t)(eol - line) : strlen(line);
-                while (len && (line[len - 1] == '\r' || line[len - 1] == ' '))
-                    len--;
-                if (len >= 8 && len < 256 && line[0] == '/' &&
-                    !strncasecmp(line + len - 7, ".ffpfsc", 7)) {
-                    char tmp[256];
-                    memcpy(tmp, line, len);
-                    tmp[len] = '\0';
-                    if (strstr(tmp, names[0]) && len < out_sz) {
-                        memcpy(out, tmp, len + 1);
-                        return 1;
-                    }
+                size_t n = eol ? (size_t)(eol - line) : strlen(line);
+                while (n && (line[n - 1] == '\r' || line[n - 1] == ' ')) n--;
+                if (n >= 8 && n < PATH_MAX && line[0] == '/') {
+                    char tmp[PATH_MAX];
+                    memcpy(tmp, line, n);
+                    tmp[n] = '\0';
+                    if (ends_ffpfsc(tmp))
+                        snprintf(roots[*count++], PATH_MAX, "%s", tmp);
                 }
                 if (!eol) break;
                 line = eol + 1;
             }
         }
     }
+}
+
+static int
+ffpfsc_find_image(const char *dir, const char *title_id, char *out, size_t out_sz) {
+    static const char *const link_names[] = { "mount_img.lnk", "mount.lnk", NULL };
+    char base9[16];
+    snprintf(base9, sizeof(base9), "%.9s", title_id);
+
+    for (int i = 0; link_names[i]; i++) {
+        char p[256];
+        struct stat st;
+        if (read_link_line(dir, link_names[i], p, sizeof(p)) && ends_ffpfsc(p) &&
+            stat(sys_path(p), &st) == 0 && S_ISREG(st.st_mode)) {
+            snprintf(out, out_sz, "%s", p);
+            return 1;
+        }
+    }
+
+    /* enumerated search, cached across titles of one scan */
+    if (!g_ffpfsc_cand_at || time(NULL) - g_ffpfsc_cand_at > 120) {
+        static char roots[40][PATH_MAX];
+        int nroots = 0;
+        g_ffpfsc_cand_count = 0;
+        ffpfsc_enum_roots(roots, &nroots, 40);
+        for (int i = 0; i < nroots; i++) {
+            struct stat st;
+            if (stat(sys_path(roots[i]), &st) == 0 && S_ISREG(st.st_mode)) {
+                /* a manual.lst entry is the file itself */
+                if (g_ffpfsc_cand_count < FFPFSC_CAND_MAX)
+                    snprintf(g_ffpfsc_cand[g_ffpfsc_cand_count++],
+                             sizeof(g_ffpfsc_cand[0]), "%s", roots[i]);
+            } else {
+                ffpfsc_scan_root(roots[i]);
+            }
+        }
+        g_ffpfsc_cand_at = time(NULL);
+    }
+    /* the title id in the file name or in its folder path */
+    for (int i = 0; i < g_ffpfsc_cand_count; i++)
+        if (ci_contains(g_ffpfsc_cand[i], base9) || ci_contains(g_ffpfsc_cand[i], title_id)) {
+            snprintf(out, out_sz, "%s", g_ffpfsc_cand[i]);
+            return 1;
+        }
     return 0;
 }
+
 
 /* checked on fw 11.60. app.pkg: header says retail or fake (fake is listed,
    never patched). no app.pkg: shadowmount, or homebrew if app.json says
@@ -445,7 +583,7 @@ scan_one(const char *base, const char *name, patchdl_title_t *t,
                           t->mount_from, sizeof(t->mount_from));
         /* a .ffpfsc image behind this mount can be updated (it converts
            to a normal install, see patchdl_websrv.c) */
-        if (find_ffpfsc_image(t->title_id, t->image_path, sizeof(t->image_path)))
+        if (ffpfsc_find_image(dir, t->title_id, t->image_path, sizeof(t->image_path)))
             t->source_type = PATCHDL_SOURCE_FFPFSC;
     } else {
         return -1; /* empty / leftover directory */
