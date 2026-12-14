@@ -19,6 +19,7 @@ const SOURCE_TYPES = {
   official:    { className: "ok",       installAllowed: true  },
   external:    { className: "external", installAllowed: true  },
   shadowmount: { className: "shadow",   installAllowed: false },
+  ffpfsc:      { className: "shadow",   installAllowed: true  },
   unknown:     { className: "blocked",  installAllowed: false },
   fake:        { className: "blocked",  installAllowed: false },
 };
@@ -52,6 +53,7 @@ const fallback = {
       official: { allow_check: true, allow_download: true, allow_install: true },
       external: { allow_check: true, allow_download: true, allow_install: true },
       shadowmount: { allow_check: true, allow_download: false, allow_install: false },
+      ffpfsc: { allow_check: true, allow_download: true, allow_install: true },
       unknown: { allow_check: true, allow_download: false, allow_install: false },
       fake: { allow_check: true, allow_download: false, allow_install: false },
     },
@@ -443,6 +445,8 @@ function bindElements() {
     searchInput: document.getElementById("searchInput"),
     defaultPolicy: document.getElementById("defaultPolicy"),
     downloadDrive: document.getElementById("downloadDrive"),
+    ffpfscDrive: document.getElementById("ffpfscDrive"),
+    ffpfscRecompress: document.getElementById("ffpfscRecompress"),
     installAfterDownload: document.getElementById("installAfterDownload"),
     deleteAfterInstall: document.getElementById("deleteAfterInstall"),
     verifyDownloads: document.getElementById("verifyDownloads"),
@@ -674,6 +678,7 @@ function renderSettings() {
   els.installAfterDownload.checked = Boolean(state.config.install_after_download);
   els.deleteAfterInstall.checked = Boolean(state.config.delete_pkg_after_install);
   if (els.verifyDownloads) els.verifyDownloads.checked = Boolean(state.config.verify_downloads);
+  if (els.ffpfscRecompress) els.ffpfscRecompress.checked = Boolean(state.config.ffpfsc_recompress);
   if (els.homeShortcut) els.homeShortcut.checked = state.config.home_shortcut !== false;
   renderConnStepper();
   els.allowlistHosts.replaceChildren(...(state.config.cdn_allowlist || []).map((host) => {
@@ -1407,15 +1412,29 @@ function renderDrives() {
   if (!sel) return;
   const current = state.config.download_drive || "/data";
   const list = drives || [{ path: current }];
-  sel.replaceChildren(...list.map((d) => {
-    const opt = document.createElement("option");
-    opt.value = d.path;
-    opt.textContent = d.free_mb != null
-      ? `${driveLabel(d.path)} · ${t("rail.free", { space: formatMb(d.free_mb) })}`
-      : driveLabel(d.path);
-    opt.selected = d.path === current;
-    return opt;
-  }));
+  const fill = (el, cur, emptyLabel) => {
+    if (!el) return;
+    const opts = list.map((d) => {
+      const opt = document.createElement("option");
+      opt.value = d.path;
+      opt.textContent = d.free_mb != null
+        ? `${driveLabel(d.path)} · ${t("rail.free", { space: formatMb(d.free_mb) })}`
+        : driveLabel(d.path);
+      opt.selected = d.path === cur;
+      return opt;
+    });
+    if (emptyLabel) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = emptyLabel;
+      opt.selected = !cur;
+      opts.unshift(opt);
+    }
+    el.replaceChildren(...opts);
+  };
+  fill(sel, current, null);
+  // ffpfsc workload drive: "" follows the download drive
+  fill(els.ffpfscDrive, state.config.ffpfsc_drive || "", t("settings.ffpfscDriveDefault"));
 }
 
 async function loadDrives() {
@@ -1520,6 +1539,8 @@ async function saveConfig() {
     ...state.config,
     default_policy: els.defaultPolicy.value,
     download_drive: els.downloadDrive.value || state.config.download_drive || "/data",
+    ffpfsc_drive: els.ffpfscDrive ? els.ffpfscDrive.value : (state.config.ffpfsc_drive || ""),
+    ffpfsc_recompress: els.ffpfscRecompress ? els.ffpfscRecompress.checked : Boolean(state.config.ffpfsc_recompress),
     install_after_download: els.installAfterDownload.checked,
     delete_pkg_after_install: els.deleteAfterInstall.checked,
     verify_downloads: els.verifyDownloads ? els.verifyDownloads.checked : Boolean(state.config.verify_downloads),
@@ -1631,7 +1652,9 @@ async function doInstall(game, force = false, replace = false) {
       // it only goes on as the whole game, one question and the rest is the same
       game.installing = false;
       renderGames();
-      const ask = b.refused ? "install.confirmReplaceRefused"
+      const ask = b.ffpfsc
+        ? (state.config.ffpfsc_recompress ? "install.confirmFfpfscRecompress" : "install.confirmFfpfsc")
+        : b.refused ? "install.confirmReplaceRefused"
         : !b.downgrade ? "install.confirmReplace"
         : b.ps4 ? "install.confirmDowngradePs4" : "install.confirmDowngrade";
       if (window.confirm(t(ask, { name: game.name })))

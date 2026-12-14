@@ -204,6 +204,11 @@
                 <em class="field-hint" data-i18n="settings.downloadFolderHint">New downloads go here. Packages that are already downloaded stay where they are.</em>
               </label>
               <label class="field">
+                <span data-i18n="settings.ffpfscDrive">FFPFSC Work Drive</span>
+                <select id="ffpfscDrive"></select>
+                <em class="field-hint" data-i18n="settings.ffpfscDriveHint">Drive for ffpfsc game downloads, staging and recompressing. The updated game itself installs internal, as every PS5 install does.</em>
+              </label>
+              <label class="field">
                 <span data-i18n="settings.language">Language</span>
                 <select id="language"></select>
               </label>
@@ -235,6 +240,16 @@
                 </span>
                 <span class="toggle">
                   <input id="verifyDownloads" type="checkbox" aria-label="Verify downloaded pieces" data-i18n-aria-label="settings.verifyAria" />
+                  <span class="track"></span>
+                </span>
+              </label>
+              <label class="switch-row">
+                <span>
+                  <strong data-i18n="settings.ffpfscRecompress">Recompress updated ffpfsc games</strong>
+                  <em data-i18n="settings.ffpfscRecompressHint">After updating a .ffpfsc game (which installs it normally), turn it back into a .ffpfsc on the ffpfsc work drive via Game Compressor. Experimental: Game Compressor must be running, and the game stays installed if it fails.</em>
+                </span>
+                <span class="toggle">
+                  <input id="ffpfscRecompress" type="checkbox" aria-label="Recompress updated ffpfsc games" data-i18n-aria-label="settings.ffpfscRecompress" />
                   <span class="track"></span>
                 </span>
               </label>

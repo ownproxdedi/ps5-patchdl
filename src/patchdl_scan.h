@@ -21,6 +21,7 @@ typedef enum {
     PATCHDL_SOURCE_SHADOWMOUNT = 2,
     PATCHDL_SOURCE_UNKNOWN     = 3,
     PATCHDL_SOURCE_FAKE        = 4, /* debug/fake-signed, not supported */
+    PATCHDL_SOURCE_FFPFSC      = 5, /* shadowmount from a .ffpfsc image */
 } patchdl_source_t;
 
 /* from the installed app.pkg header */
@@ -38,6 +39,7 @@ typedef struct {
     char             installed_version[16];
     char             source_path[256];
     char             mount_from[256];
+    char             image_path[256];   /* .ffpfsc file for FFPFSC titles, else "" */
     char             version_file_uri[256]; /* from app.db, for version.xml */
     char             app_content_id[64];    /* from app.json's piece names */
     char             appdb_rows[512];       /* app.db rows when > 1, for diag */

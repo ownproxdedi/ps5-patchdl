@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -300,6 +301,87 @@ mount_is_shadow(const char *title_id, const struct statfs *mounts, int nmounts) 
     return 0;
 }
 
+/* where a shadowmount was mounted from (the mount table's source name) */
+static void
+mount_shadow_from(const char *title_id, const struct statfs *mounts, int nmounts,
+                  char *out, size_t out_sz) {
+    out[0] = '\0';
+    for (int i = 0; i < nmounts; i++) {
+        const char *from = mounts[i].f_mntfromname;
+        const char *on   = mounts[i].f_mntonname;
+        if ((strstr(from, "/mnt/shadowmnt") || strstr(on, "/mnt/shadowmnt")) &&
+            (strstr(from, title_id) || strstr(on, title_id))) {
+            strncpy(out, from, out_sz - 1);
+            out[out_sz - 1] = '\0';
+            return;
+        }
+    }
+}
+
+/* SMP's own scan roots (its defaults, config.ini may add more). a .ffpfsc
+   image is named after the title id, with or without the _NN suffix the
+   app dir carries. returns 1 and fills the full path when one is there */
+static int
+find_ffpfsc_image(const char *title_id, char *out, size_t out_sz) {
+    static const char *const roots[] = {
+        "/data/homebrew", "/data/etaHEN/games",
+        "/mnt/ext0/homebrew", "/mnt/ext1/homebrew",
+        "/mnt/ext0/etaHEN/games", "/mnt/ext1/etaHEN/games",
+        "/mnt/usb0/homebrew", "/mnt/usb1/homebrew", "/mnt/usb2/homebrew",
+        "/mnt/usb3/homebrew", "/mnt/usb4/homebrew", "/mnt/usb5/homebrew",
+        "/mnt/usb6/homebrew", "/mnt/usb7/homebrew",
+        "/mnt/usb0/etaHEN/games", "/mnt/usb1/etaHEN/games",
+        "/mnt/usb2/etaHEN/games", "/mnt/usb3/etaHEN/games",
+        "/mnt/usb4/etaHEN/games", "/mnt/usb5/etaHEN/games",
+        "/mnt/usb6/etaHEN/games", "/mnt/usb7/etaHEN/games",
+        "/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/usb3",
+        "/mnt/usb4", "/mnt/usb5", "/mnt/usb6", "/mnt/usb7",
+        NULL,
+    };
+    /* base 9 chars and the full dir name, either can be the file's stem */
+    char names[2][40];
+    snprintf(names[0], sizeof(names[0]), "%.9s", title_id);
+    snprintf(names[1], sizeof(names[1]), "%s", title_id);
+    for (int v = 0; v < 2; v++) {
+        if (v && !strcmp(names[0], names[1])) continue;
+        for (int i = 0; roots[i]; i++) {
+            char p[PATH_MAX];
+            struct stat st;
+            snprintf(p, sizeof(p), "%s/%s.ffpfsc", roots[i], names[v]);
+            if (stat(sys_path(p), &st) == 0 && S_ISREG(st.st_mode)) {
+                strncpy(out, p, out_sz - 1);
+                out[out_sz - 1] = '\0';
+                return 1;
+            }
+        }
+    }
+    /* manual.lst registrations can live anywhere */
+    {
+        char lst[8192];
+        if (!read_small_file("/data/shadowmount", "manual.lst", lst, sizeof(lst))) {
+            for (char *line = lst; *line; ) {
+                char *eol = strchr(line, '\n');
+                size_t len = eol ? (size_t)(eol - line) : strlen(line);
+                while (len && (line[len - 1] == '\r' || line[len - 1] == ' '))
+                    len--;
+                if (len >= 8 && len < 256 && line[0] == '/' &&
+                    !strncasecmp(line + len - 7, ".ffpfsc", 7)) {
+                    char tmp[256];
+                    memcpy(tmp, line, len);
+                    tmp[len] = '\0';
+                    if (strstr(tmp, names[0]) && len < out_sz) {
+                        memcpy(out, tmp, len + 1);
+                        return 1;
+                    }
+                }
+                if (!eol) break;
+                line = eol + 1;
+            }
+        }
+    }
+    return 0;
+}
+
 /* checked on fw 11.60. app.pkg: header says retail or fake (fake is listed,
    never patched). no app.pkg: shadowmount, or homebrew if app.json says
    "fake":true. with app.pkg that marker only means "not from the CDN" */
@@ -359,6 +441,12 @@ scan_one(const char *base, const char *name, patchdl_title_t *t,
         if (try_param_json(dir, t)) /* from the mounted sce_sys */
             try_param_sfo(dir, t);
         t->source_type = PATCHDL_SOURCE_SHADOWMOUNT;
+        mount_shadow_from(t->title_id, mounts, nmounts,
+                          t->mount_from, sizeof(t->mount_from));
+        /* a .ffpfsc image behind this mount can be updated (it converts
+           to a normal install, see patchdl_websrv.c) */
+        if (find_ffpfsc_image(t->title_id, t->image_path, sizeof(t->image_path)))
+            t->source_type = PATCHDL_SOURCE_FFPFSC;
     } else {
         return -1; /* empty / leftover directory */
     }
@@ -406,6 +494,7 @@ patchdl_source_str(patchdl_source_t src) {
     case PATCHDL_SOURCE_OFFICIAL:    return "official";
     case PATCHDL_SOURCE_EXTERNAL:    return "external";
     case PATCHDL_SOURCE_SHADOWMOUNT: return "shadowmount";
+    case PATCHDL_SOURCE_FFPFSC:      return "ffpfsc";
     case PATCHDL_SOURCE_FAKE:        return "fake";
     default:                          return "unknown";
     }

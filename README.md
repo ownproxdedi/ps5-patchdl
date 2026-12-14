@@ -41,10 +41,11 @@ A few things it does on top of that:
 - A download that gets interrupted continues where it stopped, also after a pause or a restart of PatchDL.
 - After a successful install the package is deleted. You can switch that off.
 - Optionally every piece is checked against Sony's checksums.
+- PS5 games mounted from a `.ffpfsc` image can be updated: the image is set aside as `.bak` and the update installs as a normal game. Optionally it is recompressed back to `.ffpfsc` afterwards (via PS5 Game Compressor), on the internal drive or a USB/external drive of your choice.
 - There's a switch for a PatchDL tile on the home screen.
 - The interface is available in ten languages.
 
-PatchDL only updates games installed from disc or the PlayStation Store. It doesn't download games, and it doesn't touch system software.
+PatchDL only updates games installed from disc or the PlayStation Store, plus PS5 games mounted from a `.ffpfsc` image (see below). It doesn't download games, and it doesn't touch system software.
 
 ## Screenshots
 
@@ -103,7 +104,7 @@ Start PatchDL again and press Resume.
 
 PatchDL is an independent project and not affiliated with or endorsed by Sony Interactive Entertainment. "PlayStation", "PS5" and "PS4" are trademarks of Sony Interactive Entertainment Inc.
 
-PatchDL downloads official, unmodified updates for games that are already installed. It doesn't download games, doesn't contain Sony software, keys or game content, and doesn't install unsigned or modified packages. Use it with games you own. Issues about pirated content will be closed.
+PatchDL downloads official, unmodified updates for games that are already installed. It doesn't download games, doesn't contain Sony software, keys or game content, and doesn't install unsigned or modified packages. One exception: a PS5 game mounted from a `.ffpfsc` image (ShadowMountPlus) can be updated too. A Sony update can't patch a mounted image, so PatchDL sets the `.ffpfsc` aside as `.bak`, removes the shadowmount copy and installs the update as a normal internal game; your saves stay. In Settings you can pick the drive ffpfsc downloads and staging work on (internal or USB/external, separate from the download drive), and optionally have the updated game recompressed back to `.ffpfsc` on that drive afterwards via [PS5 Game Compressor](https://github.com/juma-sayeh/PS5-Game-Compressor) — experimental, needs Game Compressor running, and the game simply stays installed if recompressing fails. Use it with games you own. Issues about pirated content will be closed.
 
 ## Building
 

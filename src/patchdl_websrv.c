@@ -38,6 +38,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <poll.h>
+#include <signal.h>
 #include <errno.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -115,6 +116,10 @@ typedef struct {
     int       not_removed; /* replace: the console kept the old version */
     char      note[200];   /* replace: what each removal try did */
     int       can_replace; /* turned down: Install again offers the whole game */
+    int       ffpfsc_recompress; /* ffpfsc convert: recompress after install */
+    int       recompress_started;
+    char      ffpfsc_bak[300];   /* set-aside .ffpfsc image (.bak suffix) */
+    char      ffpfsc_drive[32];  /* workload drive chosen for ffpfsc work */
 } install_stream_t;
 
 #define MAX_STREAMS 8
@@ -216,7 +221,9 @@ static struct {
     int  home_shortcut;            /* home-screen tile */
     int  max_connections;          /* 1..POOL_MAX_CONN */
     char download_drive[32];       /* /data, /mnt/extN or /mnt/usbN */
-} g_cfg = { "deny", 1, 1, 0, 1, 4, "/data" };
+    char ffpfsc_drive[32];         /* workload drive for ffpfsc titles, "" = download drive */
+    int  ffpfsc_recompress;        /* after a ffpfsc update: compress back via Game Compressor */
+} g_cfg = { "deny", 1, 1, 0, 1, 4, "/data", "", 0 };
 
 /* workers share one job, extra titles queue. the sidecar bitmap survives
    reboots. lock: g_pool.mtx, not g_mutex */
@@ -354,9 +361,28 @@ current_root(char *out, size_t sz) {
     snprintf(out, sz, "%s/patchdl", drive);
 }
 
-/* existing folder on any drive, else the current one. title_id must be safe */
+/* the drive ffpfsc work (download, staging, recompress output) belongs on:
+   the ffpfsc setting while it's mounted, else the download drive */
 static void
-title_dir(const char *title_id, char *out, size_t sz) {
+ffpfsc_work_drive(char *out, size_t sz) {
+    char drive[32] = "";
+    pthread_mutex_lock(&g_drive_mtx);
+    snprintf(drive, sizeof drive, "%s", g_cfg.ffpfsc_drive);
+    pthread_mutex_unlock(&g_drive_mtx);
+    if (!drive[0]) {
+        pthread_mutex_lock(&g_drive_mtx);
+        snprintf(drive, sizeof drive, "%s", g_cfg.download_drive);
+        pthread_mutex_unlock(&g_drive_mtx);
+    }
+    if (!drive_name_ok(drive) || !drive_mounted(drive))
+        snprintf(drive, sizeof drive, "/data");
+    snprintf(out, sz, "%s", drive);
+}
+
+/* existing folder on any drive, else the current (or, with use_work, the
+   ffpfsc workload) drive. title_id must be safe */
+static void
+title_dir_ex(const char *title_id, int use_work, char *out, size_t sz) {
     char        drives[MAX_DRIVES][32], root[64];
     int         n = list_drives(drives, MAX_DRIVES);
     struct stat st;
@@ -364,8 +390,19 @@ title_dir(const char *title_id, char *out, size_t sz) {
         snprintf(out, sz, "%s/patchdl/%s", drives[i], title_id);
         if (stat(out, &st) == 0 && S_ISDIR(st.st_mode)) return;
     }
-    current_root(root, sizeof root);
+    if (use_work) {
+        char drive[32];
+        ffpfsc_work_drive(drive, sizeof drive);
+        snprintf(root, sizeof root, "%s/patchdl", drive);
+    } else {
+        current_root(root, sizeof root);
+    }
     snprintf(out, sz, "%s/%s", root, title_id);
+}
+
+static void
+title_dir(const char *title_id, char *out, size_t sz) {
+    title_dir_ex(title_id, 0, out, sz);
 }
 
 static void
@@ -386,6 +423,7 @@ static const char config_tail_json[] =
   "\"official\":{\"allow_check\":true,\"allow_download\":true,\"allow_install\":true},"
   "\"external\":{\"allow_check\":true,\"allow_download\":true,\"allow_install\":true},"
   "\"shadowmount\":{\"allow_check\":true,\"allow_download\":false,\"allow_install\":false},"
+  "\"ffpfsc\":{\"allow_check\":true,\"allow_download\":true,\"allow_install\":true},"
   "\"unknown\":{\"allow_check\":true,\"allow_download\":false,\"allow_install\":false},"
   "\"fake\":{\"allow_check\":true,\"allow_download\":false,\"allow_install\":false}"
   "},"
@@ -1183,7 +1221,7 @@ build_status_json(void) {
 /* policy + allowlist come from config_tail_json */
 static char *
 build_config_json(void) {
-    char head[384], root[64];
+    char head[512], root[64];
 
     current_root(root, sizeof root);
     pthread_mutex_lock(&g_mutex);
@@ -1194,13 +1232,16 @@ build_config_json(void) {
              "\"verify_downloads\":%s,"
              "\"home_shortcut\":%s,"
              "\"max_connections\":%d,"
-             "\"download_drive\":\"%s\",\"download_dir\":\"%s\",",
+             "\"download_drive\":\"%s\",\"download_dir\":\"%s\","
+             "\"ffpfsc_drive\":\"%s\",\"ffpfsc_recompress\":%s,",
              g_cfg.default_policy[0] ? g_cfg.default_policy : "deny",
              g_cfg.install_after_download ? "true" : "false",
              g_cfg.delete_pkg_after_install ? "true" : "false",
              g_cfg.verify_downloads ? "true" : "false",
              g_cfg.home_shortcut ? "true" : "false",
-             g_cfg.max_connections, g_cfg.download_drive, root);
+             g_cfg.max_connections, g_cfg.download_drive, root,
+             g_cfg.ffpfsc_drive,
+             g_cfg.ffpfsc_recompress ? "true" : "false");
     pthread_mutex_unlock(&g_mutex);
 
     char *out = malloc(strlen(head) + sizeof(config_tail_json));
@@ -1226,13 +1267,16 @@ save_config(void) {
             "\"delete_pkg_after_install\":%s,\n"
             "\"verify_downloads\":%s,\n"
             "\"home_shortcut\":%s,\n"
-            "\"max_connections\":%d,\n\"download_drive\":\"%s\",\n\"titles\":{",
+            "\"max_connections\":%d,\n\"download_drive\":\"%s\",\n"
+            "\"ffpfsc_drive\":\"%s\",\"ffpfsc_recompress\":%s,\n\"titles\":{",
             g_cfg.default_policy[0] ? g_cfg.default_policy : "deny",
             g_cfg.install_after_download ? "true" : "false",
             g_cfg.delete_pkg_after_install ? "true" : "false",
             g_cfg.verify_downloads ? "true" : "false",
             g_cfg.home_shortcut ? "true" : "false",
-            g_cfg.max_connections, g_cfg.download_drive);
+            g_cfg.max_connections, g_cfg.download_drive,
+            g_cfg.ffpfsc_drive,
+            g_cfg.ffpfsc_recompress ? "true" : "false");
     for (size_t i = 0; i < g_title_count; i++)
         fprintf(f, "%s\"%s\":%s", i ? "," : "",
                 g_titles[i].title_id, g_titles[i].enabled ? "true" : "false");
@@ -1315,6 +1359,17 @@ load_config(void) {
             pthread_mutex_unlock(&g_drive_mtx);
         }
     }
+    {
+        char drive[32] = "";
+        json_get_str(buf, "ffpfsc_drive", drive, sizeof drive);
+        if (drive_name_ok(drive)) {
+            pthread_mutex_lock(&g_drive_mtx);
+            snprintf(g_cfg.ffpfsc_drive, sizeof g_cfg.ffpfsc_drive, "%s", drive);
+            pthread_mutex_unlock(&g_drive_mtx);
+        }
+    }
+    g_cfg.ffpfsc_recompress =
+        json_get_bool(buf, "ffpfsc_recompress", g_cfg.ffpfsc_recompress);
 
     overlay_title_policy(buf, g_titles, g_title_count);
     free(buf);
@@ -1414,6 +1469,7 @@ build_titles_json(void) {
                                                                   : "none");
         jbuf_append(&j, ",\"source_path\":");  jbuf_append_str(&j, t->source_path);
         jbuf_append(&j, ",\"mount_from\":");   jbuf_append_str(&j, t->mount_from);
+        jbuf_append(&j, ",\"image_path\":");   jbuf_append_str(&j, t->image_path);
         jbuf_append(&j, ",\"version_file_uri\":");
             jbuf_append_ver_or_null(&j, t->version_file_uri);
         jbuf_append(&j, ",\"patch_title_id\":");
@@ -1719,8 +1775,8 @@ set_title_enabled(struct MHD_Connection *conn, const char *title_id, int en) {
 /* the name comes from the CDN, validate it or a bad version.xml walks
    out of the folder */
 static void
-title_pkg_path(const char *title_id, const char *patch_url,
-               char *out, size_t out_sz) {
+title_pkg_path_ex(const char *title_id, const char *patch_url, int use_work,
+                  char *out, size_t out_sz) {
     const char *base = strrchr(patch_url, '/');
     char name[192];
     size_t n;
@@ -1736,9 +1792,15 @@ title_pkg_path(const char *title_id, const char *patch_url,
     }
     {
         char dir[160];
-        title_dir(title_id, dir, sizeof dir);
+        title_dir_ex(title_id, use_work, dir, sizeof dir);
         snprintf(out, out_sz, "%s/%s", dir, name);
     }
+}
+
+static void
+title_pkg_path(const char *title_id, const char *patch_url,
+               char *out, size_t out_sz) {
+    title_pkg_path_ex(title_id, patch_url, 0, out, out_sz);
 }
 
 static int
@@ -2786,11 +2848,12 @@ do_download_locked(struct MHD_Connection *conn, const char *title_id,
     snprintf(job->version, sizeof job->version, "%s", version ? version : "");
 
     {
+        int use_work = (src == PATCHDL_SOURCE_FFPFSC);
         snprintf(job->manifest_url, sizeof job->manifest_url, "%s", patch_url);
-        title_dir(title_id, job->dir, sizeof job->dir);
+        title_dir_ex(title_id, use_work, job->dir, sizeof job->dir);
         /* create it now so later lookups find it even if the drive changes */
         make_title_dir(job->dir);
-        title_pkg_path(title_id, patch_url, job->dest, sizeof job->dest);
+        title_pkg_path_ex(title_id, patch_url, use_work, job->dest, sizeof job->dest);
         job->is_manifest = url_is_manifest(patch_url);
     }
     job->verify = verify;
@@ -3540,6 +3603,10 @@ unhold_title_locked(const char *title_id) {
 typedef struct {
     char              tid[16], dest[320], cid[64], name[128];
     int               patch_only;   /* PS4: only the patch comes off */
+    int               ffpfsc_convert; /* the old version is a .ffpfsc image */
+    int               recompress;     /* convert back to .ffpfsc afterwards */
+    char              image_path[256]; /* the .ffpfsc, set aside as .bak */
+    char              work_drive[32];
     install_stream_t *claim;
 } replace_job_t;
 
@@ -3674,12 +3741,23 @@ static const int REMOVE_WAIT_SECS[2] = { 60, 300 };
 static void *
 replace_thread(void *arg) {
     replace_job_t *job = arg;
-    char           msg[128], note[200] = "", line[200];
-    int            rc = -1, gone = 0, n = 0;
+    char           msg[128], note[400] = "", line[512];
+    int            rc = -1, gone = 0, n = 0, renamed = 0, aborted = 0;
     time_t         t0 = time(NULL);
 
     if (!job->patch_only) cover_from_pkg(job->dest);
-    for (int attempt = 0; attempt < 2 && !gone; attempt++) {
+    /* ffpfsc convert: set the image aside first, so ShadowMountPlus stops
+       mounting/registering the old version while the update goes on. if
+       that fails, SMP may remount it mid-install: don't start at all */
+    if (job->ffpfsc_convert && job->image_path[0]) {
+        char bak[300];
+        snprintf(bak, sizeof bak, "%s.bak", job->image_path);
+        renamed = (rename(job->image_path, bak) == 0);
+        aborted = !renamed;
+        n += snprintf(note + n, sizeof note - (size_t)n, "%s ffpfsc image %s",
+                      n ? ";" : "", renamed ? "set aside (.bak)" : "could not be set aside, aborted");
+    }
+    for (int attempt = 0; attempt < 2 && !gone && !aborted; attempt++) {
         int urc = job->patch_only
             ? patchdl_install_uninstall_patch(job->tid, attempt, msg, sizeof msg)
             : patchdl_install_uninstall(job->tid, attempt, msg, sizeof msg);
@@ -3695,12 +3773,27 @@ replace_thread(void *arg) {
     }
     snprintf(line, sizeof line, "replace %s: %s", job->tid, note);
     pkg_log_note(line);
-    if (gone)
+    if (gone && !aborted)
         rc = patchdl_install_local_pkg(job->dest, job->tid, NULL, job->cid,
                                        job->name[0] ? job->name : NULL,
                                        msg, sizeof msg);
+    if (job->ffpfsc_convert && renamed && rc != 0) {
+        /* nothing went on: give the old image its name back */
+        char bak[300];
+        snprintf(bak, sizeof bak, "%s.bak", job->image_path);
+        if (rename(bak, job->image_path) == 0)
+            n += snprintf(note + n, sizeof note - (size_t)n,
+                          "%s ffpfsc restored", n ? ";" : "");
+    }
     pthread_mutex_lock(&g_mutex);
     snprintf(job->claim->note, sizeof job->claim->note, "%s", note);
+    if (job->ffpfsc_convert && rc == 0) {
+        job->claim->ffpfsc_recompress = job->recompress;
+        snprintf(job->claim->ffpfsc_bak, sizeof job->claim->ffpfsc_bak,
+                 "%s.bak", job->image_path);
+        snprintf(job->claim->ffpfsc_drive, sizeof job->claim->ffpfsc_drive,
+                 "%s", job->work_drive);
+    }
     job->claim->claiming = 0;
     job->claim->started  = job->claim->last = time(NULL);
     if (rc != 0) {
@@ -3722,7 +3815,7 @@ static enum MHD_Result
 do_replace_install(struct MHD_Connection *conn, const char *title_id,
                    const char *dest, const char *version, const char *name,
                    const char *game_dir, const char *content_id, int force,
-                   int patch_only) {
+                   int patch_only, const char *ffpfsc_image, int recompress) {
     char              ecid[64] = "", etid[48] = "", msg[128], resp[320], tag[16];
     char             *aj;
     const char       *reason;
@@ -3808,6 +3901,11 @@ do_replace_install(struct MHD_Connection *conn, const char *title_id,
     snprintf(job->cid, sizeof job->cid, "%s", ecid);
     snprintf(job->name, sizeof job->name, "%s", name ? name : "");
     job->patch_only = patch_only;
+    job->ffpfsc_convert = (ffpfsc_image && ffpfsc_image[0]);
+    job->recompress     = recompress && job->ffpfsc_convert;
+    snprintf(job->image_path, sizeof job->image_path, "%s",
+             ffpfsc_image ? ffpfsc_image : "");
+    ffpfsc_work_drive(job->work_drive, sizeof job->work_drive);
     job->claim = claim;
     if (pthread_create(&th, NULL, replace_thread, job)) {
         free(job);
@@ -3894,8 +3992,11 @@ do_install(struct MHD_Connection *conn, const char *title_id,
         return queue_json(conn, MHD_HTTP_FORBIDDEN,
                           "{\"ok\":false,\"reason\":\"title_disabled\"}");
 
-    /* only real installs get patched, shadowmounts are download-only */
-    if (src != PATCHDL_SOURCE_OFFICIAL && src != PATCHDL_SOURCE_EXTERNAL)
+    /* only real installs get patched in place. a ffpfsc title has no
+       install to patch: its update converts it (below), the .ffpfsc is
+       set aside and the update goes on as the whole game */
+    if (src != PATCHDL_SOURCE_OFFICIAL && src != PATCHDL_SOURCE_EXTERNAL &&
+        src != PATCHDL_SOURCE_FFPFSC)
         return queue_json(conn, MHD_HTTP_FORBIDDEN,
                           "{\"ok\":false,\"reason\":\"install_not_allowed_for_source\"}");
 
@@ -3915,6 +4016,41 @@ do_install(struct MHD_Connection *conn, const char *title_id,
         return queue_json(conn, MHD_HTTP_CONFLICT, stat(dest, &pst) == 0
                           ? "{\"ok\":false,\"reason\":\"download_unverified\"}"
                           : "{\"ok\":false,\"reason\":\"download_incomplete\"}");
+    }
+
+    /* ffpfsc (PS5): the update cannot patch the mounted image, so updating
+       converts the title: the .ffpfsc is set aside (.bak), the shadowmount
+       registration comes off and Sony's pkg goes on as a normal install.
+       ask first, like a reinstall. with ffpfsc_recompress on, Game
+       Compressor turns the updated install back into a .ffpfsc afterwards
+       (best effort, see ffpfsc_recompress_thread) */
+    if (src == PATCHDL_SOURCE_FFPFSC) {
+        char image[256] = "", gdir[256] = "";
+        if (!strncmp(title_id, "CUSA", 4))
+            return queue_json(conn, MHD_HTTP_FORBIDDEN,
+                              "{\"ok\":false,\"reason\":\"install_not_allowed_for_source\"}");
+        if (!replace)
+            return queue_json(conn, MHD_HTTP_CONFLICT,
+                "{\"ok\":false,\"reason\":\"needs_reinstall\",\"ffpfsc\":true}");
+        pthread_mutex_lock(&g_mutex);
+        for (size_t i = 0; i < g_title_count; i++)
+            if (!strcmp(g_titles[i].title_id, title_id)) {
+                snprintf(image, sizeof image, "%s", g_titles[i].image_path);
+                break;
+            }
+        pthread_mutex_unlock(&g_mutex);
+        title_pkg_path_ex(title_id, patch_url, 1, dest, sizeof dest);
+        if (url_is_manifest(patch_url))
+            ensure_local_manifest(title_id, patch_url, dest);
+        title_game_dir(title_id, gdir, sizeof gdir);
+        {
+            int recomp;
+            pthread_mutex_lock(&g_mutex);
+            recomp = g_cfg.ffpfsc_recompress;
+            pthread_mutex_unlock(&g_mutex);
+            return do_replace_install(conn, title_id, dest, version, name, gdir,
+                                      NULL, force, 0, image, recomp);
+        }
     }
 
     /* PS5: an update on another base than the installed game is turned down
@@ -3938,7 +4074,7 @@ do_install(struct MHD_Connection *conn, const char *title_id,
                     : "{\"ok\":false,\"reason\":\"needs_reinstall\"}");
             title_game_dir(title_id, gdir, sizeof gdir);
             return do_replace_install(conn, title_id, dest, version, name, gdir,
-                                      NULL, force, 0);
+                                      NULL, force, 0, NULL, 0);
         }
         can_replace = fits < 0 && there;
     }
@@ -3957,7 +4093,7 @@ do_install(struct MHD_Connection *conn, const char *title_id,
         title_game_dir(title_id, gdir, sizeof gdir);
         title_pkg_path(title_id, patch_url, dest, sizeof(dest));
         return do_replace_install(conn, title_id, dest, version, name, gdir,
-                                  content_id, force, 1);
+                                  content_id, force, 1, NULL, 0);
     }
 
     /* the update lands next to the game and needs about the pkg size free
@@ -4649,6 +4785,22 @@ handle_config_post(struct MHD_Connection *conn, const char *body) {
         if (drive_name_ok(drive) && drive_mounted(drive)) {
             pthread_mutex_lock(&g_drive_mtx);
             snprintf(g_cfg.download_drive, sizeof g_cfg.download_drive, "%s", drive);
+            pthread_mutex_unlock(&g_drive_mtx);
+        }
+    }
+    g_cfg.ffpfsc_recompress =
+        json_get_bool(body, "ffpfsc_recompress", g_cfg.ffpfsc_recompress);
+    if (strstr(body, "\"ffpfsc_drive\"")) {
+        /* "" picks the download drive again */
+        char drive[32] = "";
+        json_get_str(body, "ffpfsc_drive", drive, sizeof drive);
+        if (!drive[0]) {
+            pthread_mutex_lock(&g_drive_mtx);
+            g_cfg.ffpfsc_drive[0] = '\0';
+            pthread_mutex_unlock(&g_drive_mtx);
+        } else if (drive_name_ok(drive) && drive_mounted(drive)) {
+            pthread_mutex_lock(&g_drive_mtx);
+            snprintf(g_cfg.ffpfsc_drive, sizeof g_cfg.ffpfsc_drive, "%s", drive);
             pthread_mutex_unlock(&g_drive_mtx);
         }
     }
@@ -5387,6 +5539,215 @@ rescan_titles(int recheck) {
 #define POST_INSTALL_GIVE_UP (5 * 60)
 #define VERSION_ONLY_SECS    (2 * 60)
 
+/* --- ffpfsc recompress, delegated to Game Compressor -------------------
+   After a ffpfsc convert-install is verified, the updated game can be
+   turned back into a .ffpfsc on the workload drive. Packing itself is
+   Game Compressor's job (its repo has no license to copy code from, and
+   PFSC packing is a project of its own): PatchDL asks it over loopback
+   HTTP, waits for the job, checks the output file, then takes the
+   temporary genuine install off again. Everything here is best effort:
+   any failure leaves the updated game installed and the old image as
+   .bak next to where it was, and says so in the log. */
+
+#define GC_PORT 5910
+
+static void
+gc_url_encode(const char *in, char *out, size_t out_sz) {
+    static const char hexd[] = "0123456789ABCDEF";
+    size_t o = 0;
+    for (size_t i = 0; in[i] && o + 3 < out_sz; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~') {
+            out[o++] = (char)c;
+        } else {
+            out[o++] = '%';
+            out[o++] = hexd[c >> 4];
+            out[o++] = hexd[c & 15];
+        }
+    }
+    out[o] = '\0';
+}
+
+static int
+gc_contains_ci(const char *hay, const char *needle) {
+    size_t n = strlen(needle);
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < n && hay[i] &&
+               tolower((unsigned char)hay[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == n) return 1;
+    }
+    return 0;
+}
+
+/* one plain-HTTP GET on loopback (Game Compressor is http-only, and the
+   curl helpers in patchdl_net.c are https-only by design). the reply body
+   lands in out, 0 when the status was 200 */
+static int
+gc_http_get(const char *path, char *out, size_t out_sz) {
+    char              req[1400], *raw = NULL, *body;
+    size_t            raw_len = 0, raw_cap = 0;
+    int               fd, rc = -1;
+    struct sockaddr_in sa;
+    struct timeval    tv = { 10, 0 };
+
+    out[0] = '\0';
+    if ((fd = socket(AF_INET, SOCK_STREAM, 0)) < 0) return -1;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family      = AF_INET;
+    sa.sin_port        = htons(GC_PORT);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) goto done;
+    snprintf(req, sizeof req,
+             "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path);
+    if (send(fd, req, strlen(req), 0) < 0) goto done;
+    for (;;) {
+        ssize_t n;
+        if (raw_len + 8192 > raw_cap) {
+            char *np = realloc(raw, raw_len + 16384);
+            if (!np) goto done;
+            raw = np;
+            raw_cap = raw_len + 16384;
+        }
+        n = recv(fd, raw + raw_len, raw_cap - raw_len, 0);
+        if (n < 0) goto done;
+        if (!n) break;
+        raw_len += (size_t)n;
+        if (raw_len >= 128 * 1024) break;
+    }
+    if (!raw) goto done;
+    if (raw_len >= raw_cap) {   /* room for the terminator */
+        char *np = realloc(raw, raw_len + 1);
+        if (!np) goto done;
+        raw = np;
+    }
+    raw[raw_len] = '\0';
+    if (!raw_len || !strstr(raw, " 200")) goto done;
+    body = strstr(raw, "\r\n\r\n");
+    if (!body) goto done;
+    body += 4;
+    if (gc_contains_ci(raw, "chunked")) {
+        size_t o = 0;
+        char  *p = body;
+        while (*p && o + 1 < out_sz) {
+            long chunk = strtol(p, &p, 16);
+            if (chunk <= 0 || (p[0] == '\r' && p[1] == '\n')) break;
+            if (p[0] == '\r') p++;
+            if (p[0] == '\n') p++;
+            for (long i = 0; i < chunk && p[i] && o + 1 < out_sz; i++)
+                out[o++] = p[i];
+            p += chunk;
+            if (p[0] == '\r') p++;
+            if (p[0] == '\n') p++;
+        }
+        out[o] = '\0';
+    } else {
+        snprintf(out, out_sz, "%s", body);
+    }
+    rc = 0;
+done:
+    free(raw);
+    close(fd);
+    return rc;
+}
+
+typedef struct {
+    char tid[16];          /* 9-char base title id */
+    char bak[300];         /* the set-aside old image */
+    char drive[32];        /* workload drive */
+    char source_path[256]; /* the fresh install's folder, Game Compressor's source */
+} ff_recomp_job_t;
+
+static void *
+ffpfsc_recompress_thread(void *arg) {
+    ff_recomp_job_t *job = arg;
+    char             line[640], url[1400], enc[512], body[8192], output[320] = "";
+    char             dest[16] = "", usb_id[16] = "";
+    int              seen_busy = 0, idle_polls = 0, done_ok = 0;
+
+    signal(SIGPIPE, SIG_IGN);   /* a GC disconnect must not kill the payload */
+    snprintf(line, sizeof line, "recompress %s: asking Game Compressor on :%d (drive %s)",
+             job->tid, GC_PORT, job->drive);
+    pkg_log_note(line);
+    if (!strcmp(job->drive, "/data")) {
+        snprintf(dest, sizeof dest, "internal");
+        snprintf(output, sizeof output, "/data/homebrew/%s.ffpfsc", job->tid);
+    } else if (!strncmp(job->drive, "/mnt/usb", 8)) {
+        snprintf(dest, sizeof dest, "usb");
+        snprintf(usb_id, sizeof usb_id, "%s", job->drive + 5); /* usbN */
+        snprintf(output, sizeof output, "%s/homebrew/%s.ffpfsc", job->drive, job->tid);
+    } else {
+        snprintf(line, sizeof line,
+                 "recompress %s: Game Compressor has no %s target, pick internal or USB "
+                 "as ffpfsc drive; game stays installed, old image at %s",
+                 job->tid, job->drive, job->bak);
+        pkg_log_note(line);
+        free(job);
+        return NULL;
+    }
+    gc_url_encode(job->source_path, enc, sizeof enc);
+    snprintf(url, sizeof url,
+             "/api/gc/compress?titleId=%s&sourcePath=%s&format=exfat"
+             "&destination=%s%s%s&deletePolicy=keep",
+             job->tid, enc, dest, usb_id[0] ? "&usbId=" : "", usb_id);
+    if (gc_http_get(url, body, sizeof body) || !strstr(body, "\"ok\":true")) {
+        snprintf(line, sizeof line,
+                 "recompress %s: Game Compressor did not start the job (is it running?); "
+                 "game stays installed, old image at %s", job->tid, job->bak);
+        pkg_log_note(line);
+        free(job);
+        return NULL;
+    }
+    /* the compress job can run for hours on a big game; poll while it runs */
+    for (int waited = 0; waited < 3 * 3600 && !done_ok; waited += 15) {
+        struct stat st;
+        sleep(15);
+        if (gc_http_get("/api/gc/job", body, sizeof body) == 0 &&
+            strstr(body, "\"busy\":true")) {
+            seen_busy = 1;
+            idle_polls = 0;
+            continue;
+        }
+        if (stat(output, &st) == 0 && st.st_size > 0) {
+            done_ok = 1;   /* also catches a job that finished before poll one */
+            break;
+        }
+        if (++idle_polls > 4)
+            break;   /* idle well past the start and still no output */
+    }
+    (void)seen_busy;
+    if (!done_ok) {
+        snprintf(line, sizeof line,
+                 "recompress %s: no %s appeared; game stays installed, old image at %s",
+                 job->tid, output, job->bak);
+        pkg_log_note(line);
+        free(job);
+        return NULL;
+    }
+    /* the .ffpfsc is verified by Game Compressor's own mount check; take
+       the temporary genuine install off so SMP registers the image, not
+       both. saves stay either way */
+    {
+        char msg[128];
+        (void)patchdl_install_uninstall(job->tid, 0, msg, sizeof msg);
+        for (int i = 0; i < 60; i++) {
+            if (patchdl_scan_app_installed(job->tid) != 1) break;
+            sleep(1);   /* SMP remounting the new image also reads as installed */
+        }
+    }
+    g_scan_now = 1;
+    snprintf(line, sizeof line,
+             "recompress %s: done, %s is the updated game again (old version at %s)",
+             job->tid, output, job->bak);
+    pkg_log_note(line);
+    free(job);
+    return NULL;
+}
+
 /* did the install really take this pkg? version and app.json (the file
    and size) must both say so */
 static void
@@ -5470,13 +5831,40 @@ check_one_install(int idx) {
                      patchdl_scan_read_errno());
         pkg_log_note(note);
     }
-    pthread_mutex_lock(&g_mutex);
-    if ((st = stream_find(tid))) {     /* the entry may have been reused */
-        st->checked  = 1;
-        st->verified = ok || ver_only ? 1 : -1;
-        st->deleted  = deleted;
+    {
+        ff_recomp_job_t *rj = NULL;
+        pthread_mutex_lock(&g_mutex);
+        if ((st = stream_find(tid))) {     /* the entry may have been reused */
+            st->checked  = 1;
+            st->verified = ok || ver_only ? 1 : -1;
+            st->deleted  = deleted;
+            if (st->verified == 1 && st->ffpfsc_recompress && !st->recompress_started) {
+                st->recompress_started = 1;
+                if ((rj = calloc(1, sizeof *rj))) {
+                    snprintf(rj->tid, sizeof rj->tid, "%.9s", tid);
+                    snprintf(rj->bak, sizeof rj->bak, "%s", st->ffpfsc_bak);
+                    snprintf(rj->drive, sizeof rj->drive, "%s", st->ffpfsc_drive);
+                    for (size_t i = 0; i < g_title_count; i++)
+                        if (!strncmp(g_titles[i].title_id, tid, 9)) {
+                            snprintf(rj->source_path, sizeof rj->source_path,
+                                     "%s", g_titles[i].source_path);
+                            break;
+                        }
+                    if (!rj->source_path[0])
+                        snprintf(rj->source_path, sizeof rj->source_path,
+                                 "/user/app/%.9s", tid);
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_mutex);
+        if (rj) {
+            pthread_t th;
+            if (pthread_create(&th, NULL, ffpfsc_recompress_thread, rj) == 0)
+                pthread_detach(th);
+            else
+                free(rj);
+        }
     }
-    pthread_mutex_unlock(&g_mutex);
 }
 
 static void
